@@ -4,9 +4,14 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <format>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -27,6 +32,61 @@ std::string current_iso_utc() {
     return std::format("{:%Y-%m-%dT%H:%M:%SZ}", secs);
 }
 
+class EventStore {
+public:
+    explicit EventStore(std::size_t max_events)
+        : max_events_(max_events == 0 ? 1 : max_events) {}
+
+    nlohmann::json add(const std::string& source,
+                       const std::string& category,
+                       const nlohmann::json& payload,
+                       const std::string& received_at) {
+        std::scoped_lock lock(mutex_);
+        const std::uint64_t id = ++next_id_;
+
+        nlohmann::json ev = {
+            {"id", id},
+            {"received_at", received_at},
+            {"source", source},
+            {"category", category},
+            {"payload", payload}
+        };
+
+        if (events_.size() >= max_events_) {
+            events_.pop_front();
+        }
+        events_.push_back(ev);
+        return ev;
+    }
+
+    nlohmann::json recent(std::size_t limit) const {
+        std::scoped_lock lock(mutex_);
+        const std::size_t count = events_.size() < limit ? events_.size() : limit;
+
+        std::vector<nlohmann::json> items;
+        items.reserve(count);
+
+        auto it = events_.end();
+        for (std::size_t i = 0; i < count; ++i) {
+            --it;
+            items.push_back(*it);
+        }
+
+        return nlohmann::json{
+            {"total_stored", events_.size()},
+            {"total_ingested", next_id_},
+            {"returned", items.size()},
+            {"events", items}
+        };
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::deque<nlohmann::json> events_;
+    std::size_t max_events_;
+    std::uint64_t next_id_ = 0;
+};
+
 } // namespace
 
 int main() {
@@ -36,38 +96,78 @@ int main() {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
-    std::atomic<uint64_t> received_count{0};
+    EventStore store(1000);
 
     server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
         nlohmann::json body = {{"status", "ok"}};
         res.set_content(body.dump(), "application/json");
     });
 
-    server.Post("/events", [&received_count](const httplib::Request& req, httplib::Response& res) {
+    server.Post("/events", [&store](const httplib::Request& req, httplib::Response& res) {
         try {
-            auto parsed = nlohmann::json::parse(req.body);
+            const auto parsed = nlohmann::json::parse(req.body);
             if (!parsed.contains("source") || !parsed["source"].is_string() ||
+                parsed["source"].get<std::string>().empty() ||
                 !parsed.contains("payload")) {
                 res.status = 400;
-                res.set_content(R"({"error":"missing or invalid 'source' or 'payload'"})",
-                                "application/json");
+                res.set_content(
+                    R"({"error":"missing or invalid non-empty 'source' or 'payload'"})",
+                    "application/json");
                 return;
             }
 
-            const uint64_t id = ++received_count;
-            nlohmann::json out = {
-                {"id", id},
-                {"received_at", current_iso_utc()},
-                {"source", parsed["source"]},
-                {"payload", parsed["payload"]}
-            };
+            std::string category = "general";
+            if (parsed.contains("category")) {
+                if (!parsed["category"].is_string() ||
+                    parsed["category"].get<std::string>().empty()) {
+                    res.status = 400;
+                    res.set_content(R"({"error":"'category' must be a non-empty string"})",
+                                    "application/json");
+                    return;
+                }
+                category = parsed["category"].get<std::string>();
+            }
+
+            const auto created = store.add(
+                parsed["source"].get<std::string>(),
+                category,
+                parsed["payload"],
+                current_iso_utc());
 
             res.status = 201;
-            res.set_content(out.dump(), "application/json");
+            res.set_content(created.dump(), "application/json");
         } catch (const nlohmann::json::parse_error&) {
             res.status = 400;
             res.set_content(R"({"error":"invalid json"})", "application/json");
         }
+    });
+
+    server.Get("/events", [&store](const httplib::Request& req, httplib::Response& res) {
+        std::size_t limit = 50;
+        if (req.has_param("limit")) {
+            try {
+                const int parsed_limit = std::stoi(req.get_param_value("limit"));
+                if (parsed_limit <= 0) {
+                    res.status = 400;
+                    res.set_content(R"({"error":"'limit' must be a positive integer"})",
+                                    "application/json");
+                    return;
+                }
+                limit = static_cast<std::size_t>(parsed_limit);
+                if (limit > 1000) {
+                    limit = 1000;
+                }
+            } catch (const std::exception&) {
+                res.status = 400;
+                res.set_content(R"({"error":"invalid 'limit' query parameter"})",
+                                "application/json");
+                return;
+            }
+        }
+
+        const auto payload = store.recent(limit);
+        res.status = 200;
+        res.set_content(payload.dump(), "application/json");
     });
 
     const std::string host = "0.0.0.0";
