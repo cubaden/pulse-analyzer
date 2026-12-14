@@ -1,0 +1,14 @@
+﻿build/
+out/
+*.obj
+*.o
+*.lib
+*.a
+*.dll
+*.exe
+*.pdb
+*.ilk
+.vs/
+.vscode/
+.idea/
+.DS_Store
