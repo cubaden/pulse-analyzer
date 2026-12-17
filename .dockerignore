@@ -1,0 +1,15 @@
+﻿.git/
+.github/
+.vs/
+.vscode/
+.idea/
+**/build/
+**/out/
+**/*.exe
+**/*.dll
+**/*.pdb
+**/*.ilk
+**/*.obj
+**/*.o
+*.md
+.DS_Store

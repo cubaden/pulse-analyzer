@@ -1,15 +1,16 @@
 ﻿#include <httplib.h>
 #include <nlohmann/json.hpp>
 
-#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <deque>
-#include <format>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -28,8 +29,16 @@ void handle_signal(int signal) {
 std::string current_iso_utc() {
     using namespace std::chrono;
     const auto now = system_clock::now();
-    const auto secs = floor<seconds>(now);
-    return std::format("{:%Y-%m-%dT%H:%M:%SZ}", secs);
+    const std::time_t now_c = system_clock::to_time_t(now);
+    std::tm utc_tm{};
+#if defined(_WIN32)
+    gmtime_s(&utc_tm, &now_c);
+#else
+    gmtime_r(&now_c, &utc_tm);
+#endif
+    std::ostringstream oss;
+    oss << std::put_time(&utc_tm, "%Y-%m-%dT%H:%M:%SZ");
+    return oss.str();
 }
 
 class EventStore {
